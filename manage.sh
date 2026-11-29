@@ -281,9 +281,9 @@ rc_json_str() {
 rc_json_opt() { if [[ -n "${1-}" ]]; then rc_json_str "$1"; else printf 'null'; fi; }
 
 # Aggregate the components: configured / effective are on, off, mixed or "".
-# State stays on/off while a toggle is in progress on every component; a
-# hand-made half-on mix reads as off (nothing survives it) only when no
-# component is on.
+# Components whose configured policies disagree (a half-on mix made by hand)
+# report state=error with rc_error_text; recovery enable|disable still writes
+# and heals them because R_ERROR stays empty.
 rc_aggregate() {
   local entry name conf eff pol c="" e="" first=true
   for entry in ${R_COMPONENTS[@]+"${R_COMPONENTS[@]}"}; do
@@ -300,9 +300,20 @@ rc_state() {
   rc_aggregate
   if [[ -n "$R_ERROR" ]]; then echo error
   elif [[ "$R_SUPPORTED" != true ]]; then echo unsupported
-  elif [[ -z "$RC_CONFIGURED" ]]; then echo error
+  elif [[ -z "$RC_CONFIGURED" || "$RC_CONFIGURED" == mixed ]]; then echo error
   elif [[ -n "$RC_EFFECTIVE" && "$RC_EFFECTIVE" != "$RC_CONFIGURED" ]]; then echo pending
   else echo "$RC_CONFIGURED"
+  fi
+}
+
+# Reason shown with state=error.
+rc_error_text() {
+  rc_aggregate
+  if [[ -n "$R_ERROR" ]]; then printf '%s' "$R_ERROR"
+  elif [[ "$RC_CONFIGURED" == mixed ]]; then
+    printf 'components disagree; run recovery enable or disable'
+  elif [[ -z "$RC_CONFIGURED" && "$R_SUPPORTED" == true ]]; then
+    printf 'policy unreadable'
   fi
 }
 
@@ -321,7 +332,7 @@ rc_recovery_json() {
       "$(rc_json_str "$name")" "$(rc_json_opt "$conf")" "$(rc_json_opt "$eff")" "$(rc_json_opt "$pol")"
     sep=","
   done
-  printf '],"note":%s,"error":%s}' "$(rc_json_opt "$R_NOTE")" "$(rc_json_opt "$R_ERROR")"
+  printf '],"note":%s,"error":%s}' "$(rc_json_opt "$R_NOTE")" "$(rc_json_opt "$([[ "$state" == error ]] && rc_error_text)")"
 }
 
 # One human line for status: "Recovery: on" / "Recovery: pending (off after restart)".
@@ -329,7 +340,7 @@ rc_recovery_line() {
   local state; state="$(rc_state)"; rc_aggregate
   case "$state" in
     pending) printf 'Recovery: pending (%s after restart)\n' "$RC_CONFIGURED" ;;
-    error) printf 'Recovery: error (%s)\n' "${R_ERROR:-policy unreadable}" ;;
+    error) printf 'Recovery: error (%s)\n' "$(rc_error_text)" ;;
     unsupported) printf 'Recovery: unsupported (%s)\n' "${R_NOTE:-no exit-recovery manager}" ;;
     *) printf 'Recovery: %s (%s)\n' "$state" "$R_MANAGER" ;;
   esac
@@ -456,13 +467,45 @@ rc_launchd_write() {
   done
 }
 
-# Restart helper for manage.sh restart: reload when the policy is pending,
-# otherwise kickstart. Works with exit recovery on or off.
+# Job state as launchd sees it. A loaded job whose process exited is not
+# running: with KeepAlive off launchd leaves it loaded and idle.
+rc_launchd_loaded() { /bin/launchctl print "system/$1" &>/dev/null; }
+rc_launchd_pid() {
+  /bin/launchctl print "system/$1" 2>/dev/null | awk '/^\tpid = /{print $3; exit}'
+}
+# 0 when every label is loaded with a live process (manage.sh status uses it
+# for lifecycle=running; loaded without a process is lifecycle=down).
+rc_launchd_running() {
+  local label
+  for label in "${RECOVERY_LABELS[@]}"; do
+    [[ -n "$(rc_launchd_pid "$label")" ]] || return 1
+  done
+}
+
+# Start helper for manage.sh start on the hosted instance (idempotent):
+# load a job that manual stop unloaded, kickstart a loaded job whose process
+# exited, leave a running job alone.
+rc_launchd_start() {
+  local label
+  for label in "${RECOVERY_LABELS[@]}"; do
+    if ! rc_launchd_loaded "$label"; then
+      rc_svc_ctl enable "$label" >/dev/null 2>&1 || return 1
+    elif [[ -z "$(rc_launchd_pid "$label")" ]]; then
+      rc_svc_ctl kickstart "$label" >/dev/null 2>&1 || return 1
+    fi
+  done
+}
+
+# Restart helper for manage.sh restart: load an unloaded job, reload when
+# the policy is pending, otherwise kickstart -k. Works with exit recovery
+# on or off and when the process has already exited.
 rc_launchd_restart() {
   local label state
   rc_read; state="$(rc_state)"
   for label in "${RECOVERY_LABELS[@]}"; do
-    if [[ "$state" == pending ]]; then
+    if ! rc_launchd_loaded "$label"; then
+      rc_svc_ctl enable "$label" >/dev/null 2>&1 || return 1
+    elif [[ "$state" == pending ]]; then
       rc_svc_ctl disable "$label" >/dev/null 2>&1 || return 1
       rc_svc_ctl enable "$label" >/dev/null 2>&1 || return 1
     else
@@ -619,13 +662,17 @@ cmd_start() {
   # 有章 = 生产副本（此前被停用）：v2.6 enable = load -w（清持久禁用 + 加载，
   # KeepAlive 立即拉起）；darwin 27 上 bootstrap 组合对 unload 过的服务报 I/O error 5，弃用。
   if is_prod_instance; then
-    svc_ctl enable "system/$LAUNCHD_LABEL" 2>/dev/null || true
+    # 未加载 → load -w；已加载但进程已退出（恢复关闭时崩溃）→ kickstart。
+    if ! rc_launchd_start; then
+      log_error "免密启动失败：svc-ctl helper 未安装或调用失败（root 一次性安装）：sudo bash ~/Services/install-svc-ctl.sh"
+      return 1
+    fi
     sleep 2
     if wait_health; then
-      log_ok "已回托管（load -w）。  pid $(port_listener_pid)  →  http://localhost:$PORT"
+      log_ok "已回托管。  pid $(port_listener_pid)  →  http://localhost:$PORT"
       return 0
     fi
-    log_error "免密启动失败：svc-ctl helper 未安装（root 一次性安装）：sudo bash ~/Services/install-svc-ctl.sh"
+    log_error "已交给 launchd 启动，但健康检查未通过。看日志与 launchctl print system/$LAUNCHD_LABEL。"
     exit 1
   fi
   start_service || exit 1
@@ -711,7 +758,7 @@ cmd_restart() {
   fi
   # 本目录实例被系统 Daemon 托管：svc-ctl kickstart -k 显式重启（自动恢复关闭时
   # 同样有效）；策略待生效时改走 unload/load 按新 KeepAlive 重新加载。绝不 nohup 第二实例。
-  if daemon_managed_here; then
+  if daemon_managed_here || recovery_managed; then  # 进程已退出/已人工停止的生产副本同样走 launchd
     log_info "system LaunchDaemon — restarting via svc-ctl …"
     rc_launchd_restart || { log_error "Restart failed: svc-ctl restart of $LAUNCHD_LABEL failed."; return 1; }
   elif port_held_elsewhere; then
@@ -797,7 +844,8 @@ cmd_status() {
     else lifecycle="down"
     fi
   elif plist_present; then
-    if system_managed; then lifecycle="running"
+    if rc_launchd_running; then lifecycle="running"
+    elif system_managed; then lifecycle="down"   # 已加载但进程已退出
     elif is_disabled; then lifecycle="stopped (intentional)"
     else lifecycle="down"
     fi
