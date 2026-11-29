@@ -281,6 +281,9 @@ rc_json_str() {
 rc_json_opt() { if [[ -n "${1-}" ]]; then rc_json_str "$1"; else printf 'null'; fi; }
 
 # Aggregate the components: configured / effective are on, off, mixed or "".
+# State stays on/off while a toggle is in progress on every component; a
+# hand-made half-on mix reads as off (nothing survives it) only when no
+# component is on.
 rc_aggregate() {
   local entry name conf eff pol c="" e="" first=true
   for entry in ${R_COMPONENTS[@]+"${R_COMPONENTS[@]}"}; do
@@ -298,7 +301,6 @@ rc_state() {
   if [[ -n "$R_ERROR" ]]; then echo error
   elif [[ "$R_SUPPORTED" != true ]]; then echo unsupported
   elif [[ -z "$RC_CONFIGURED" ]]; then echo error
-  elif [[ "$RC_CONFIGURED" == mixed ]]; then echo pending
   elif [[ -n "$RC_EFFECTIVE" && "$RC_EFFECTIVE" != "$RC_CONFIGURED" ]]; then echo pending
   else echo "$RC_CONFIGURED"
   fi
@@ -527,6 +529,7 @@ rc_systemd_write() {
       printf '[Service]\nRestart=no\n' > "$file"
     else
       rm -f "$file"
+      rmdir "$(dirname "$file")" 2>/dev/null || true
     fi
   done
   rc_systemctl daemon-reload || { R_ERROR="daemon-reload failed"; return 1; }
