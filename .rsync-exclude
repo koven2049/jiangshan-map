@@ -19,3 +19,6 @@ config/local.auth.json
 .video_agent/
 .v2c/
 .DS_Store
+
+# 远端自有的探活文件（云端镜像的 http.server 以它应答 GET /health），部署不碰
+/health

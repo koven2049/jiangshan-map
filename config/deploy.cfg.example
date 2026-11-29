@@ -3,3 +3,5 @@ env = production
 # 唯一发布目标 = origin（koven2049/jiangshan-map）。
 ssh_target =
 remote_path =
+# 云端镜像（deploy-mirror）：user@host:/path，公网静态站点 docroot
+mirror_target =

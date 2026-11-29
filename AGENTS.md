@@ -97,5 +97,21 @@ deploy-local`：rsync 到同机 `~/Services/jiangshan-map`（默认目标，须�
 绝不托管给系统（install-daemon 拒绝无章检出）。**实例身份 = 部署盖章**：
 deploy-local 成功后向目标副本写 `config/env=production`（唯一写入点），无章检出 = Test；
 源副本带章拒绝部署（方向单向）；托管判定目录级（label 在系统域且监听进程属本目录），
-托管态 stop 走免密 `svc-ctl` bootout 真停、start 幂等、restart 靠 kill+KeepAlive 免 sudo；
+托管态 stop 走免密 `svc-ctl disable`（unload -w）真停、start 用 `svc-ctl enable`（load -w）
+回托管、restart 用 `svc-ctl kickstart -k` 显式重启（策略待生效时 unload/load）；
 端口被别目录实例占用时诚实报错。`deploy`（git push）不落盘、不盖章。
+
+**云端镜像。** aliyun-sz1 的公网静态站点 docroot 由 `./manage.sh deploy-mirror [-d]`
+同步：目标取 `config/deploy.cfg` 的 `mirror_target`，带 `.rsync-exclude` 并额外排除
+`.workflow/` `.github/`（docroot 整体对外可读），部署后盖章。该目录由 systemd
+用户单元 `jiangshan-map.service` 以 `python3 -m http.server` 直接托管（不经
+`server.py`，端口见单元的 ExecStart），`GET /health` 由远端自有的 `health` 静态文件应答
+（已列入排除清单）。镜像上 manage.sh 识别 Linux：start = `systemctl --user enable --now`，
+stop = `disable --now`（人工停服，直到下次 start），restart = `systemctl --user restart`。
+
+**异常自动恢复。** `./manage.sh recovery enable|disable` 只切换进程异常退出后是否被拉起，
+`./manage.sh recovery` 与 `status` 回读策略，`status --json` 输出供个人数据账本读取的
+manage-sh.status/1 文档；启停与恢复策略相互独立。mini 读写 plist 的 `KeepAlive`
+（需 svc-ctl v3 的 recovery 动词，helper 版本不够时状态报 error），运行中切换为 pending，
+下一次 restart 或 start 生效。云端镜像写 `~/.config/systemd/user/jiangshan-map.service.d/`
+的 drop-in，`daemon-reload` 在线生效、进程不中断，重新部署后保留。

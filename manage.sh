@@ -204,6 +204,356 @@ guard_prod_daemon_stop() {
   return 2
 }
 
+# ── 云端镜像（Linux）：aliyun-sz1 用户单元 jiangshan-map.service 托管 ──────────
+# 该镜像由 deploy-mirror 同步并盖章；单元直接以本目录为 WorkingDirectory 跑
+# python3 -m http.server（不经 server.py），/health 由远端自有的 health 静态文件提供。
+SYSTEMD_UNIT=jiangshan-map.service
+on_linux() { [[ "$(uname -s)" == Linux ]]; }
+usvc() { systemctl --user "$@"; }
+# 目录级托管判定（Linux）：有章 且 用户单元的 WorkingDirectory 就是本目录。
+unit_managed_here() {
+  on_linux && is_prod_instance && command -v systemctl &>/dev/null &&
+    [[ "$(usvc show "$SYSTEMD_UNIT" -p WorkingDirectory --value 2>/dev/null)" == "$SCRIPT_DIR" ]]
+}
+# 人工停服（Linux）= stop 的 disable --now：单元未运行且未启用。
+unit_disabled() {
+  unit_managed_here && ! usvc is-active --quiet "$SYSTEMD_UNIT" &&
+    [[ "$(usvc is-enabled "$SYSTEMD_UNIT" 2>/dev/null || true)" == disabled ]]
+}
+unit_main_pid() {
+  local p; p="$(usvc show "$SYSTEMD_UNIT" -p MainPID --value 2>/dev/null || true)"
+  [[ -n "$p" && "$p" != 0 ]] && printf '%s' "$p"
+  return 0
+}
+
+# ── exit recovery（spec §异常自动恢复）：只作用于业务进程 ─────────────────────
+# mini = 系统 LaunchDaemon（launchd 后端，经 svc-ctl v3 读写 KeepAlive）；
+# aliyun-sz1 镜像 = 用户单元（systemd 后端，drop-in 在线切换）。按平台运行时选。
+if on_linux; then
+  RECOVERY_BACKEND=systemd
+  RECOVERY_SCOPE=user
+  RECOVERY_UNITS=("$SYSTEMD_UNIT")
+  PORT=18923
+else
+  RECOVERY_BACKEND=launchd
+  RECOVERY_LABELS=("$LAUNCHD_LABEL")
+fi
+# >>> manage-sh recovery core v1 >>>
+# Source: manage-sh skill assets/recovery/core.sh (bash 3.2+). Paste verbatim into
+# manage.sh together with exactly one backend block (systemd / launchd /
+# podman / none); refresh by re-pasting, do not edit in place.
+#
+# Run intent (start / stop) and exit recovery (recovery enable / disable)
+# are independent. manage.sh sets RECOVERY_BACKEND=systemd|launchd|podman|none
+# (choose at runtime when one repo deploys to several managers; paste each
+# backend block it needs). Backend <b> defines:
+#   rc_<b>_read           fill R_* from the real manager (never guess)
+#   rc_<b>_write on|off   persist the policy, apply it when the manager can
+# and sets R_MANAGER, R_SUPPORTED, R_ONLINE, R_TARGET, R_COMPONENTS
+# ("name|configured|effective|policy"), R_ERROR, R_NOTE.
+# Optional hook: recovery_managed returns non-zero when this checkout is not
+# the hosted instance (Test checkout, nohup); recovery is then unsupported.
+R_MANAGER=""; R_TARGET=""; R_SUPPORTED=false; R_ONLINE=false
+R_ERROR=""; R_NOTE=""; R_COMPONENTS=()
+
+rc_reset() {
+  R_MANAGER=""; R_TARGET=""; R_SUPPORTED=false; R_ONLINE=false
+  R_ERROR=""; R_NOTE=""; R_COMPONENTS=()
+}
+rc_read() {
+  rc_reset
+  if declare -F recovery_managed >/dev/null && ! recovery_managed; then
+    R_MANAGER=none
+    R_NOTE="this checkout is not hosted by a service manager"
+    return 0
+  fi
+  if ! declare -F "rc_${RECOVERY_BACKEND:-}_read" >/dev/null; then
+    R_ERROR="recovery backend '${RECOVERY_BACKEND:-}' is not pasted"; return 0
+  fi
+  "rc_${RECOVERY_BACKEND}_read"
+}
+rc_json_str() {
+  local s="${1-}"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"
+  s="${s//$'\t'/\\t}"; s="${s//$'\r'/}"
+  printf '"%s"' "$s"
+}
+rc_json_opt() { if [[ -n "${1-}" ]]; then rc_json_str "$1"; else printf 'null'; fi; }
+
+# Aggregate the components: configured / effective are on, off, mixed or "".
+rc_aggregate() {
+  local entry name conf eff pol c="" e="" first=true
+  for entry in ${R_COMPONENTS[@]+"${R_COMPONENTS[@]}"}; do
+    IFS='|' read -r name conf eff pol <<<"$entry"
+    if [[ "$first" == true ]]; then c="$conf"; e="$eff"; first=false; continue; fi
+    [[ "$conf" == "$c" ]] || c=mixed
+    [[ "$eff" == "$e" ]] || e=mixed
+  done
+  RC_CONFIGURED="$c"; RC_EFFECTIVE="$e"
+}
+
+# state: on | off | pending | unsupported | error
+rc_state() {
+  rc_aggregate
+  if [[ -n "$R_ERROR" ]]; then echo error
+  elif [[ "$R_SUPPORTED" != true ]]; then echo unsupported
+  elif [[ -z "$RC_CONFIGURED" ]]; then echo error
+  elif [[ "$RC_CONFIGURED" == mixed ]]; then echo pending
+  elif [[ -n "$RC_EFFECTIVE" && "$RC_EFFECTIVE" != "$RC_CONFIGURED" ]]; then echo pending
+  else echo "$RC_CONFIGURED"
+  fi
+}
+
+rc_recovery_json() {
+  local state entry name conf eff pol sep=""
+  state="$(rc_state)"
+  rc_aggregate
+  printf '{"state":%s,"configured":%s,"effective":%s,' \
+    "$(rc_json_str "$state")" "$(rc_json_opt "$RC_CONFIGURED")" "$(rc_json_opt "$RC_EFFECTIVE")"
+  printf '"manager":%s,"target":%s,"supported":%s,"online":%s,' \
+    "$(rc_json_opt "$R_MANAGER")" "$(rc_json_opt "$R_TARGET")" "$R_SUPPORTED" "$R_ONLINE"
+  printf '"apply":%s,"components":[' "$(rc_json_str "$([[ "$R_ONLINE" == true ]] && echo immediate || echo restart)")"
+  for entry in ${R_COMPONENTS[@]+"${R_COMPONENTS[@]}"}; do
+    IFS='|' read -r name conf eff pol <<<"$entry"
+    printf '%s{"name":%s,"configured":%s,"effective":%s,"policy":%s}' "$sep" \
+      "$(rc_json_str "$name")" "$(rc_json_opt "$conf")" "$(rc_json_opt "$eff")" "$(rc_json_opt "$pol")"
+    sep=","
+  done
+  printf '],"note":%s,"error":%s}' "$(rc_json_opt "$R_NOTE")" "$(rc_json_opt "$R_ERROR")"
+}
+
+# One human line for status: "Recovery: on" / "Recovery: pending (off after restart)".
+rc_recovery_line() {
+  local state; state="$(rc_state)"; rc_aggregate
+  case "$state" in
+    pending) printf 'Recovery: pending (%s after restart)\n' "$RC_CONFIGURED" ;;
+    error) printf 'Recovery: error (%s)\n' "${R_ERROR:-policy unreadable}" ;;
+    unsupported) printf 'Recovery: unsupported (%s)\n' "${R_NOTE:-no exit-recovery manager}" ;;
+    *) printf 'Recovery: %s (%s)\n' "$state" "$R_MANAGER" ;;
+  esac
+}
+
+# Full machine status for the ledger. Args: lifecycle health url exit_code.
+# lifecycle text values map to tokens: running, stopped (manual stop),
+# down, not-installed.
+rc_status_json() {
+  local lifecycle="$1" health="$2" url="$3" code="$4" token
+  case "$lifecycle" in
+    running*) token=running ;;
+    "stopped (intentional)"|stopped) token=stopped ;;
+    down*) token=down ;;
+    *) token=not-installed ;;
+  esac
+  rc_read
+  printf '{"schema":"manage-sh.status/1","service":%s,"root":%s,"host":%s,' \
+    "$(rc_json_str "$SERVICE")" "$(rc_json_str "${ROOT:-${SCRIPT_DIR:-$PWD}}")" "$(rc_json_str "$(hostname -s 2>/dev/null || hostname)")"
+  printf '"lifecycle":%s,"health":%s,"url":%s,"exit":%s,"recovery":' \
+    "$(rc_json_str "$token")" "$(rc_json_opt "$health")" "$(rc_json_opt "$url")" "$code"
+  rc_recovery_json
+  printf '}\n'
+}
+
+recovery_usage() {
+  cat <<'EOF'
+Usage: ./manage.sh recovery [status|enable|disable] [--json]
+
+Show or change exit recovery for the registered business components of this
+instance. Run state is untouched: a running service keeps running and a
+manually stopped one stays stopped until the next explicit start.
+
+  status    Show the policy read back from the manager (default).
+  enable    Restart the components after an abnormal exit.
+  disable   Leave the components down after an abnormal exit.
+  --json    Print the manage-sh.recovery/1 document.
+
+Exit codes: 0 done (state on, off or pending), 1 failure, 2 usage,
+3 unsupported by this instance.
+EOF
+}
+
+cmd_recovery() {
+  local action=status json=false arg want=""
+  for arg in "$@"; do
+    case "$arg" in
+      --json) json=true ;;
+      -h|--help) recovery_usage; return 0 ;;
+      status|enable|disable) action="$arg" ;;
+      *) recovery_usage >&2; return 2 ;;
+    esac
+  done
+  rc_read
+  if [[ "$action" != status ]]; then
+    want=on; [[ "$action" == disable ]] && want=off
+    if [[ -z "$R_ERROR" && "$R_SUPPORTED" == true ]]; then
+      local werr=""
+      "rc_${RECOVERY_BACKEND}_write" "$want" || werr="${R_ERROR:-failed to write the recovery policy}"
+      rc_read
+      [[ -z "$werr" || -n "$R_ERROR" ]] || R_ERROR="$werr"
+    fi
+  fi
+  local state; state="$(rc_state)"
+  if [[ "$json" == true ]]; then
+    printf '{"schema":"manage-sh.recovery/1","service":%s,"action":%s,"recovery":' \
+      "$(rc_json_str "$SERVICE")" "$(rc_json_str "$action")"
+    rc_recovery_json; printf '}\n'
+  else
+    rc_recovery_line
+    local entry name conf eff pol
+    for entry in ${R_COMPONENTS[@]+"${R_COMPONENTS[@]}"}; do
+      IFS='|' read -r name conf eff pol <<<"$entry"
+      printf '  %s: configured=%s effective=%s %s\n' "$name" "${conf:-?}" "${eff:-n/a}" "$pol"
+    done
+    [[ -z "$R_NOTE" ]] || printf '  note: %s\n' "$R_NOTE"
+  fi
+  case "$state" in
+    error) return 1 ;;
+    unsupported) return 3 ;;
+  esac
+  rc_aggregate
+  [[ -z "$want" || "$RC_CONFIGURED" == "$want" ]] || return 1
+  return 0
+}
+# <<< manage-sh recovery core v1 <<<
+# >>> manage-sh recovery launchd v1 >>>
+# Source: manage-sh skill assets/recovery/launchd.sh. Requires the core block
+# and svc-ctl v3 (recovery-status / recovery-on / recovery-off).
+# manage.sh sets before this block (with RECOVERY_BACKEND=launchd):
+#   RECOVERY_LABELS=(com.koven.x)   business daemons only (no tunnels, timers)
+#   SVC_CTL=/usr/local/bin/svc-ctl
+# Policy = KeepAlive in /Library/LaunchDaemons/<label>.plist. A loaded job
+# keeps the policy it was loaded with, so a change made while it runs is
+# pending until the next restart (reload) or start; status reports it.
+rc_svc_ctl() { sudo -n "$SVC_CTL" "$@"; }
+
+rc_launchd_read() {
+  R_MANAGER=launchd; R_ONLINE=false; R_TARGET="${RECOVERY_LABELS[*]}"
+  local label out conf eff loaded lit
+  for label in "${RECOVERY_LABELS[@]}"; do
+    if [[ ! -f "/Library/LaunchDaemons/$label.plist" ]]; then
+      R_NOTE="$label is not installed as a system LaunchDaemon"; return 0
+    fi
+    if ! out="$(rc_svc_ctl recovery-status "$label" 2>&1)"; then
+      R_ERROR="svc-ctl v3 unavailable: ${out//$'\n'/ }"; return 0
+    fi
+    conf="$(sed -n 's/^configured=//p' <<<"$out")"
+    lit="$(sed -n 's/^literal=//p' <<<"$out")"
+    loaded="$(sed -n 's/^loaded=//p' <<<"$out")"
+    eff="$(sed -n 's/^effective=//p' <<<"$out")"
+    [[ -n "$conf" ]] || { R_ERROR="svc-ctl returned no policy for $label"; return 0; }
+    [[ "$loaded" == true ]] || eff=""
+    R_COMPONENTS+=("$label|$conf|$eff|KeepAlive=$lit")
+  done
+  R_SUPPORTED=true
+}
+
+rc_launchd_write() {
+  local label verb=recovery-on
+  [[ "$1" == off ]] && verb=recovery-off
+  for label in "${RECOVERY_LABELS[@]}"; do
+    rc_svc_ctl "$verb" "$label" >/dev/null 2>&1 || { R_ERROR="svc-ctl $verb $label failed"; return 1; }
+  done
+}
+
+# Restart helper for manage.sh restart: reload when the policy is pending,
+# otherwise kickstart. Works with exit recovery on or off.
+rc_launchd_restart() {
+  local label state
+  rc_read; state="$(rc_state)"
+  for label in "${RECOVERY_LABELS[@]}"; do
+    if [[ "$state" == pending ]]; then
+      rc_svc_ctl disable "$label" >/dev/null 2>&1 || return 1
+      rc_svc_ctl enable "$label" >/dev/null 2>&1 || return 1
+    else
+      rc_svc_ctl kickstart "$label" >/dev/null 2>&1 || return 1
+    fi
+  done
+}
+# <<< manage-sh recovery launchd v1 <<<
+# >>> manage-sh recovery systemd v1 >>>
+# Source: manage-sh skill assets/recovery/systemd.sh. Requires the core block.
+# manage.sh sets before this block (with RECOVERY_BACKEND=systemd):
+#   RECOVERY_SCOPE=user|system    systemd domain that owns the business units
+#   RECOVERY_UNITS=(x.service)    business components only (no timers, tunnels)
+# Policy lives in a drop-in next to each unit, outside the deploy directory,
+# so redeploys and unit reinstalls keep it. Without a drop-in the unit's own
+# Restart= stays in force (existing policy preserved on upgrade).
+RC_DROPIN_NAME=50-manage-recovery.conf
+rc_systemctl() {
+  if [[ "$RECOVERY_SCOPE" == user ]]; then systemctl --user "$@"; else systemctl "$@"; fi
+}
+rc_dropin_file() {
+  if [[ "$RECOVERY_SCOPE" == user ]]; then
+    printf '%s/systemd/user/%s.d/%s' "${XDG_CONFIG_HOME:-$HOME/.config}" "$1" "$RC_DROPIN_NAME"
+  else
+    printf '/etc/systemd/system/%s.d/%s' "$1" "$RC_DROPIN_NAME"
+  fi
+}
+# Restart= values that bring the unit back after an abnormal exit.
+rc_restart_on() { case "${1:-no}" in no|on-success) echo off ;; *) echo on ;; esac; }
+
+rc_systemd_read() {
+  R_MANAGER="systemd-$RECOVERY_SCOPE"; R_ONLINE=true
+  R_TARGET="${RECOVERY_UNITS[*]}"
+  command -v systemctl >/dev/null 2>&1 || { R_ERROR="systemctl not found"; return 0; }
+  R_SUPPORTED=true
+  local unit out load restart reload eff conf file dropin
+  for unit in "${RECOVERY_UNITS[@]}"; do
+    if ! out="$(rc_systemctl show "$unit" -p LoadState -p Restart -p NeedDaemonReload 2>&1)"; then
+      R_ERROR="cannot read $unit: ${out//$'\n'/ }"; return 0
+    fi
+    load="$(sed -n 's/^LoadState=//p' <<<"$out")"
+    restart="$(sed -n 's/^Restart=//p' <<<"$out")"
+    reload="$(sed -n 's/^NeedDaemonReload=//p' <<<"$out")"
+    [[ "$load" == loaded ]] || { R_ERROR="$unit is ${load:-unknown}"; return 0; }
+    eff="$(rc_restart_on "$restart")"; conf="$eff"
+    file="$(rc_dropin_file "$unit")"
+    if [[ "$reload" == yes ]]; then
+      if [[ -f "$file" ]]; then
+        dropin="$(sed -n 's/^Restart=//p' "$file" | tail -n 1)"
+        conf="$(rc_restart_on "$dropin")"
+      fi
+      R_NOTE="unit files changed since the last daemon-reload"
+    fi
+    R_COMPONENTS+=("$unit|$conf|$eff|Restart=$restart")
+  done
+}
+
+rc_systemd_write() {
+  local want="$1" unit file restart
+  for unit in "${RECOVERY_UNITS[@]}"; do
+    file="$(rc_dropin_file "$unit")"
+    if [[ "$want" == off ]]; then
+      mkdir -p "$(dirname "$file")"
+      printf '[Service]\nRestart=no\n' > "$file"
+    else
+      rm -f "$file"
+    fi
+  done
+  rc_systemctl daemon-reload || { R_ERROR="daemon-reload failed"; return 1; }
+  [[ "$want" == on ]] || return 0
+  # The unit's own Restart= is off: add an on-failure drop-in.
+  local again=false
+  for unit in "${RECOVERY_UNITS[@]}"; do
+    restart="$(rc_systemctl show "$unit" -p Restart --value 2>/dev/null || true)"
+    if [[ "$(rc_restart_on "$restart")" == off ]]; then
+      file="$(rc_dropin_file "$unit")"
+      mkdir -p "$(dirname "$file")"
+      printf '[Service]\nRestart=on-failure\n' > "$file"
+      again=true
+    fi
+  done
+  if [[ "$again" == true ]]; then
+    rc_systemctl daemon-reload || { R_ERROR="daemon-reload failed"; return 1; }
+  fi
+  return 0
+}
+# <<< manage-sh recovery systemd v1 <<<
+# 托管实例才有恢复策略：mini 有章 + plist 在（人工停服期间也能读写）；
+# Linux 有章 + 单元跑本目录。Test 检出 → unsupported。
+recovery_managed() {
+  if on_linux; then unit_managed_here; else is_prod_instance && plist_present; fi
+}
+
 # ── pretty box for status ───────────────────────────────────────────────────
 box_line() { printf '│ %-9s : %s\n' "$1" "$2"; }
 
@@ -245,6 +595,13 @@ start_service() {
 }
 
 cmd_start() {
+  if unit_managed_here; then
+    # 云端镜像：用户单元托管；start = 运行意图（enable --now，幂等）。
+    usvc enable --now "$SYSTEMD_UNIT" || { log_error "systemctl --user enable --now $SYSTEMD_UNIT failed"; exit 1; }
+    wait_health || { log_error "/health not passing after ${JM_HEALTH_WAIT:-15}s."; exit 1; }
+    log_ok "Running under $SYSTEMD_UNIT (pid $(unit_main_pid))  →  http://localhost:$PORT"
+    return 0
+  fi
   if daemon_managed_here; then
     # 本目录实例由 KeepAlive 保活，start 幂等。
     log_ok "Managed by system LaunchDaemon ($LAUNCHD_LABEL) — instance kept alive; start is a no-op."
@@ -272,7 +629,13 @@ cmd_start() {
 }
 
 cmd_stop() {
-  guard_prod_daemon_stop; local grc=$?
+  if unit_managed_here; then
+    # 人工停服：disable --now（停止且不随 linger 自启），直到下次 start。
+    usvc disable --now "$SYSTEMD_UNIT" || { log_error "systemctl --user disable --now $SYSTEMD_UNIT failed"; exit 1; }
+    log_ok "Stopped ($SYSTEMD_UNIT disabled; ./manage.sh start brings it back)."
+    return 0
+  fi
+  local grc=0; guard_prod_daemon_stop || grc=$?
   [[ "$grc" -eq 0 ]] && return 0   # guard 已真停
   [[ "$grc" -eq 2 ]] && exit 1     # 托管但 helper 缺失：拒绝假成功（面板如实显示失败）
   if port_held_elsewhere; then
@@ -334,16 +697,20 @@ cmd_stop() {
 
 cmd_restart() {
   log_step "Restarting $SERVICE …"
-  # 本目录实例被系统 Daemon 托管：kill 后 KeepAlive 自动拉起新进程——重启免
-  # sudo；绝不能 nohup 起第二实例（与 respawn 抢端口）。
+  if unit_managed_here; then
+    # 云端镜像：人工停服中 restart = start；否则 systemctl --user restart（与恢复策略无关）。
+    if unit_disabled; then cmd_start; return; fi
+    usvc restart "$SYSTEMD_UNIT" || { log_error "systemctl --user restart $SYSTEMD_UNIT failed"; return 1; }
+    log_info "Waiting for health check (GET /health) …"
+    wait_health || { log_error "Restart failed: /health not passing after ${JM_HEALTH_WAIT:-15}s."; return 1; }
+    log_ok "Restarted.  pid $(unit_main_pid)  →  http://localhost:$PORT"
+    return 0
+  fi
+  # 本目录实例被系统 Daemon 托管：svc-ctl kickstart -k 显式重启（自动恢复关闭时
+  # 同样有效）；策略待生效时改走 unload/load 按新 KeepAlive 重新加载。绝不 nohup 第二实例。
   if daemon_managed_here; then
-    log_info "system LaunchDaemon owns respawn — killing instance and letting KeepAlive restart it …"
-    local pid killed=0
-    while IFS= read -r pid; do
-      [[ -n "$pid" ]] || continue
-      stop_pid "$pid" && killed=1 || log_warn "could not stop pid $pid"
-    done < <(confirmed_server_pids)
-    [[ "$killed" == 1 ]] || { log_error "No confirmed instance to restart."; return 1; }
+    log_info "system LaunchDaemon — restarting via svc-ctl …"
+    rc_launchd_restart || { log_error "Restart failed: svc-ctl restart of $LAUNCHD_LABEL failed."; return 1; }
   elif port_held_elsewhere; then
     log_error "端口 $PORT 被生产实例（~/Services 副本）占用——restart 不越目录杀生产进程。"
     log_error "要重启生产：去 ~/Services 副本执行 ./manage.sh restart。"
@@ -395,11 +762,15 @@ cmd_restart() {
 }
 
 cmd_status() {
+  local json=false
+  case "${1:-}" in "") ;; --json) json=true ;; *) usage >&2; return 2 ;; esac
   local pid="" health="not responding"
-  if is_running; then
+  if unit_managed_here; then
+    pid="$(unit_main_pid)"
+  elif is_running; then
     pid="$(cat "$PIDFILE" 2>/dev/null || true)"
   fi
-  if [[ -z "${pid:-}" ]]; then
+  if [[ -z "${pid:-}" ]] && ! unit_managed_here; then
     pid="$(confirmed_server_pids | head -n 1)"   # launchd 拉起的实例无 pidfile
   fi
   if [[ -n "${pid:-}" ]]; then
@@ -417,11 +788,24 @@ cmd_status() {
   fi
   # 生命周期四态（方案二；互斥完备，巡检者按 Lifecycle 行豁免/判异常）。
   local lifecycle="not installed"
-  if plist_present; then
+  if unit_managed_here; then
+    if usvc is-active --quiet "$SYSTEMD_UNIT"; then lifecycle="running"
+    elif unit_disabled; then lifecycle="stopped (intentional)"
+    else lifecycle="down"
+    fi
+  elif plist_present; then
     if system_managed; then lifecycle="running"
     elif is_disabled; then lifecycle="stopped (intentional)"
     else lifecycle="down"
     fi
+  fi
+  local rc=0
+  if [[ "$lifecycle" != "stopped (intentional)" ]]; then
+    [[ -n "${pid:-}" && "$health" == "OK" ]] || rc=1
+  fi
+  if [[ "$json" == true ]]; then
+    rc_status_json "$lifecycle" "$health" "http://localhost:$PORT" "$rc"
+    return "$rc"
   fi
   echo -e "${CYAN}┌─ $SERVICE (physical) · port $PORT ─────────────────${NC}"
   box_line "Status"  "$state"
@@ -430,11 +814,11 @@ cmd_status() {
   box_line "Public"  "https://deanchen.me/jiangshan-map/ (GitHub Pages, upstream repo)"
   box_line "Log"     "${LOGFILE#$SCRIPT_DIR/}"
   echo "Lifecycle: $lifecycle"
+  rc_read; rc_recovery_line
   echo -e "${CYAN}└──────────────────────────────────────────────────${NC}"
-  # 有意停用是合法状态不算故障 → exit 0（巡检豁免的机器依据）。
-  [[ "$lifecycle" == "stopped (intentional)" ]] && return 0
+  # 有意停用是合法状态不算故障 → exit 0（巡检豁免的机器依据）；
   # 全绿才 exit 0：未运行或健康失败 → 非零（监控依赖）
-  [[ -n "${pid:-}" && "$health" == "OK" ]] || return 1
+  return "$rc"
 }
 
 cmd_logs() {
@@ -539,6 +923,35 @@ cmd_deploy_local() {
   fi
 }
 
+# 云端镜像部署：rsync 代码到 config/deploy.cfg 的 mirror_target（user@host:path，
+# 公网静态站点的 docroot），随后盖章。镜像目录整体对外可读，额外排除
+# .workflow/ .github/；远端自有的 health 探活文件由 .rsync-exclude 保护。
+cmd_deploy_mirror() {
+  local dry_run=false
+  while [[ $# -gt 0 ]]; do case "$1" in -d|--dry-run) dry_run=true;; *) log_error "Unknown opt: $1"; exit 1;; esac; shift; done
+  local cfg="$SCRIPT_DIR/config/deploy.cfg" target host path
+  [[ -f "$cfg" ]] || { log_error "config/deploy.cfg not found. Copy from .example."; exit 1; }
+  target="$(grep '^mirror_target' "$cfg" | head -1 | cut -d '=' -f2- | xargs || true)"
+  [[ "$target" == *:* ]] || { log_error "deploy.cfg: mirror_target (user@host:/path) missing"; exit 1; }
+  host="${target%%:*}"; path="${target#*:}"
+  refuse_if_prod_source && exit 1
+  _check_deploy_target "$host" || { log_error "mirror_target points at this machine; use deploy-local"; exit 1; }
+  local excl="$SCRIPT_DIR/.rsync-exclude"
+  [[ -f "$excl" ]] || { log_error ".rsync-exclude missing — refusing bare --delete deploy."; exit 1; }
+  ssh "$host" "test -d '$path'" || { log_error "Remote dir not found: $target"; exit 1; }
+  local args=(-az -e ssh --itemize-changes --delete --exclude-from="$excl" --exclude=.workflow/ --exclude=.github/)
+  [[ "$dry_run" == true ]] && args+=(--dry-run)
+  log_info "Deploying (mirror) → ${target} …"
+  rsync "${args[@]}" "$SCRIPT_DIR/" "$target/"
+  if [[ "$dry_run" == true ]]; then
+    log_warn "Dry-run only — 列表里不得出现 run/ logs/ config/ health，确认后去掉 -d"
+    return 0
+  fi
+  # 部署盖章（唯一写入点，每次部署重盖）
+  ssh "$host" "mkdir -p '$path/config' && echo production > '$path/config/env'"
+  log_ok "Mirror deployed. 静态文件即时生效；manage.sh 变更后远端: ./manage.sh status"
+}
+
 pick_node() {
   local c
   for c in "$(command -v node 2>/dev/null)" "$HOME"/.nvm/versions/node/*/bin/node; do
@@ -557,25 +970,35 @@ entirely in this directory — validate, then push origin
 to any machine; no other remote is fetched or pushed.
 
 Dual form: production (mini ~/Services copy, deploy-stamped) runs under a
-system LaunchDaemon; a Test checkout (no stamp) runs under nohup in this
-directory and is never installed into launchd.
+system LaunchDaemon; the Linux cloud mirror (deploy-mirror, stamped) runs
+under the systemd user unit $SYSTEMD_UNIT; a Test checkout (no stamp) runs
+under nohup in this directory and is never installed into launchd.
 
 Usage: ./manage.sh <command> [options]
 
 Commands:
   init      Create run/ dir and config/deploy.cfg.example
   start     Start local static server on port $PORT (idempotent; managed:
-            no-op; stamped: bootstrap back into launchd)
-  stop      Stop server (managed: svc-ctl bootout real stop; test: SIGTERM
-            → SIGKILL, confirmed-identity pids only)
-  restart   stop + start (managed: kill + KeepAlive respawn; /health gates
-            exit 0)
-  status    Process + /health probe (exit 0 only when fully green)
+            no-op; stamped: load back into launchd; Linux mirror: enable
+            --now the user unit)
+  stop      Stop server (managed: svc-ctl unload -w real stop; Linux mirror:
+            disable --now; test: SIGTERM → SIGKILL, confirmed pids only);
+            stays down until start
+  restart   Restart now, whatever the recovery policy (managed: svc-ctl
+            kickstart; Linux mirror: systemctl --user restart); /health
+            gates exit 0
+  status [--json]  Process + /health probe + Recovery (exit 0 only when
+            fully green); --json prints the manage-sh.status/1 document
+  recovery [status|enable|disable] [--json]  Exit recovery of the hosted
+            process (mini: LaunchDaemon KeepAlive via svc-ctl; Linux mirror:
+            systemd user unit drop-in). Run state is untouched
   logs      Tail server.log
   deploy [-d]  Validate → push origin (koven2049/jiangshan-map); refuses a
             production-stamped source
   deploy-local [-d] [path]  Rsync code to local prod dir (same-machine dev);
             default $HOME/Services/<repo-name>; -d dry-run; stamps the target
+  deploy-mirror [-d]  Rsync code to mirror_target (config/deploy.cfg, the
+            Linux cloud mirror) and stamp it; -d dry-run
   install-daemon  Print sudo commands to install the LaunchDaemon from
             deploy/<label>.plist (production-stamped dirs only; Test refused)
   uninstall-daemon  Print sudo commands to unload and remove the daemon
@@ -584,6 +1007,8 @@ Commands:
 Examples:
   ./manage.sh start
   ./manage.sh deploy -d
+  ./manage.sh status --json
+  ./manage.sh recovery disable
 EOF
 }
 
@@ -591,7 +1016,7 @@ main() {
   local cmd="${1:-}"; [[ $# -gt 0 ]] && shift || true
   case "$cmd" in
     init) cmd_init;; start) cmd_start;; stop) cmd_stop;; restart) cmd_restart;;
-    status) cmd_status;; logs) cmd_logs "$@";; deploy) cmd_deploy "$@";; deploy-local) cmd_deploy_local "$@";;
+    status) cmd_status "$@";; recovery) cmd_recovery "$@";; deploy-mirror) cmd_deploy_mirror "$@";; logs) cmd_logs "$@";; deploy) cmd_deploy "$@";; deploy-local) cmd_deploy_local "$@";;
     install-daemon) cmd_install_daemon;; uninstall-daemon) cmd_uninstall_daemon;;
     help|--help|-h) usage;;
     "") usage; exit 1;;
