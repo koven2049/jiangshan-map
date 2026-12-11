@@ -1004,11 +1004,16 @@ cmd_deploy_mirror() {
 }
 
 pick_node() {
-  local c
-  for c in "$(command -v node 2>/dev/null)" "$HOME"/.nvm/versions/node/*/bin/node; do
-    [[ -x "$c" ]] && { echo "$c"; return; }
-  done
-  echo ""
+  local mise_bin
+  if [[ "$OSTYPE" == darwin* && -f "$SCRIPT_DIR/mise.toml" ]]; then
+    mise_bin="${HOME:-}/.local/bin/mise"
+    [[ -x "$mise_bin" ]] || mise_bin="$(command -v mise || true)"
+    if [[ -n "$mise_bin" ]]; then
+      "$mise_bin" which node
+      return
+    fi
+  fi
+  command -v node || true
 }
 
 usage() {
@@ -1045,7 +1050,8 @@ Commands:
             systemd user unit drop-in). Run state is untouched
   logs      Tail server.log
   deploy [-d]  Validate → push origin (koven2049/jiangshan-map); refuses a
-            production-stamped source
+            production-stamped source. Validation uses the project Node from
+            mise on macOS when available, otherwise Node on PATH.
   deploy-local [-d] [path]  Rsync code to local prod dir (same-machine dev);
             default $HOME/Services/<repo-name>; -d dry-run; stamps the target
   deploy-mirror [-d]  Rsync code to mirror_target (config/deploy.cfg, the
