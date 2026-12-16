@@ -2,6 +2,8 @@
 
 开发检出和生产目录分开。部署前读取工程的 AGENTS.md 和部署说明，核实目标、运行账户与当前服务状态。
 
+在由上级 Harness 管理的工作区，指定部署别名时，从工程根目录查阅 `../.workflow/environment.md`，按目标核对 SSH 账户、默认部署目录和业务域名。独立检出以本机授权的部署资料为准。
+
 - 工程提供 `manage.sh` 时，使用它管理服务。同机发布用 `./manage.sh deploy-local`，跨机发布用 `./manage.sh deploy`。
 - 部署只同步代码和依赖清单。用 `.rsync-exclude` 保护数据库、日志、上传物、缓存、配置与密钥。首次部署或排除清单变更后，先核对同步预览。
 - 部署成功后由发布入口标记生产副本。常驻服务按目标平台使用 macOS 系统 LaunchDaemon 或 Linux systemd，具体以工程的部署配置为准。
