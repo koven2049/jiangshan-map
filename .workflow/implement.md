@@ -1,7 +1,7 @@
 # implement.md — 执行规则与项目约束
 
 ```
-last-reviewed: 2026-12-11 ｜ 按需加载，不自动注入。
+last-reviewed: 2026-12-17 ｜ 按需加载，不自动注入。
 写代码、写文档、验证或派子 agent 前按需查阅。
 入口与红线见 AGENTS.md。里程碑验收见 milestone-dod skill。
 ```
@@ -29,7 +29,43 @@ server、watch 进程）在部署完成、线上验证回报之后原则上关�
 生产端已接管，本地常驻只占端口与内存。唯一例外：还有等用户确认的事项（视觉核对 /
 交互走查 / 待演示）则保留，回报时说明保留原因，确认完即关。
 
-改 JS/TS 后运行工程的 `npm run check` 或 `pnpm check`，改 Python 后运行项目的 `./manage.sh check`。修复本次引入的检查错误。配合项目正常入口的功能测试验证行为。有条件复现 bug 时，先固化复现再修根因。
+改 JS/TS 后运行工程的 `npm run check` 或 `pnpm check`，改 Python 后运行项目的 `./manage.sh check` 或工程声明的等效命令。修复本次引入的检查错误。配合项目正常入口的功能测试验证行为。有条件复现 bug 时，先固化复现再修根因。
+
+## 任务验收与续作
+
+跨会话、关键回归和需要发布的任务，在 Git 工程根用 Python 3.9+ 运行
+`.workflow/delivery.py`。简单改动继续用现有命令，无需另建进度文件。
+沿用工程的可执行测试，把目标拆成独立可观察的结果。分别列必跑步骤，避免汇总脚本跳过子项仍报成功。
+
+```sh
+python3 .workflow/delivery.py start fix-login - <<'JSON'
+{
+  "goal": "过期会话不能读取个人页，有效会话仍能读取",
+  "checks": {
+    "过期会话": ["python3", "-m", "pytest", "-q", "tests/test_login.py::test_expired"],
+    "有效会话": ["python3", "-m", "pytest", "-q", "tests/test_login.py::test_valid"]
+  },
+  "protect": ["tests/test_login.py"]
+}
+JSON
+python3 .workflow/delivery.py run fix-login
+python3 .workflow/delivery.py status fix-login --json
+```
+
+- `start <任务名> <JSON 文件或 ->` 冻结目标、命令和可选保护路径的内容。按实际工程替换示例。
+  `checks` 至少一项，使用命令参数数组。每项都要成功。确实不适用的项目可以在
+  `exempt` 中按名称写明理由。约定变更时复核差异，另起任务名，保留原证据。
+- 先复现能复现的失败。对守卫和关键断言，可用 `controls` 给同名检查指定一个应被拒绝的样例。
+  例如 `"controls":{"配置校验":{"argv":["python3","validate.py","tests/bad.json"],"exit":1}}`。
+  正例通过且反例按预期失败才算通过。反例用隔离夹具，不对生产制造故障。
+- `run` 逐项落盘。退出 77 表示跳过，其他非零表示失败。中断、失败、跳过和失效项均需补跑。
+  源码或提交变化会使原结果失效，保护文件变化先复核。换依赖、外部数据或运行环境后用
+  `run <任务名> --fresh`。输出只保存在当前终端，记录包含命令、主机、版本、时间和返回码。
+  计划、参数和探针输出中禁止写入凭证。
+- `list` 找回任务。`status <任务名> --json` 查看待办、每步结果及下一步，未完成返回非零。
+  状态保存在 Git 公共目录的 `delivery/`，同一仓的工作树共享，独立克隆之间不自动复制。
+  换机器时按原验收计划在新副本重验。需上线的任务先按[发布约定](branch-worktree-rules.md#部署与验证)
+  声明 `release`，本地检查通过后仍须实测目标。
 
 ## CLI 自述
 
@@ -67,7 +103,7 @@ harness 通用层（AGENTS.md 与 `.workflow/` 的约束、设计类文档）不
 生产配置文件（`config/deploy.cfg`、`config/env`）、`.venv/`、各子工程 `data/`、`run/`。
 
 ## 子 agent 使用
-能用就用：调研（多源 / 批量读取 / 搜索 / 长输出）与实施（独立模块开发、修复）都默认派，
+只有独立且能节省时间或提升质量的调研、实现和复核才委派，
 独立任务单条消息并发 spawn、长任务后台跑，主 session 不干等；
 方案选择权与 commit 收口不下放。
 派单四件套：目标（做什么、止于哪里）/ 输出格式（回什么）/ 工具与路径指引

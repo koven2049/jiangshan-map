@@ -62,6 +62,34 @@ test -z "$(git status --porcelain --untracked-files=all)"
 
 ### 部署与验证
 
+两台可信开发机均可发版，按同一发布提交核验。对标准目录部署，把以下 `release` 对象加入
+[任务验收计划](implement.md#任务验收与续作)，使用 `python3 .workflow/delivery.py publish <任务名>`。
+先将目标程序和验收脚本提交并推到指定分支，再从干净的发布提交运行 `run` 和 `publish`。
+
+```json
+{
+  "release": {
+    "branch": "main",
+    "mode": "deploy",
+    "files": ["src/app.py"],
+    "probe": ["python3", "scripts/verify_live.py"]
+  }
+}
+```
+
+- `branch` 填实际发布分支，`files` 列出原样部署的关键文件。`deploy` 读标准
+  `config/deploy.cfg` 的 `ssh_target` 和 `remote_path`。`deploy-local` 另填 `target`
+  为已存在的绝对路径。远端需 Python 3.9+，发布用户需可写目标父目录。
+- `probe` 由项目提供，从 `HARNESS_RELEASE_TARGET` 取得目标，检查业务结果及运行版本。
+  成功退出并在标准输出最后一个非空行给出运行中的完整 Git SHA。只读磁盘版本文件或
+  回显本地 HEAD 都不能证明进程已换新。无版本接口、使用镜像或自有发布流程时，沿用下方等效证据，
+  缺少证据时明确记录未验证。
+- 发布前核对本地、检查记录及远端分支 SHA，目标端加互斥锁。首次记录或部署脚本、排除清单
+  改变时先预演。检测到受保护路径则停止。部署成功后按提交逐项核对文件哈希并执行线上探针。
+  同一目标不自动回退到旧版。同版本重试只复核，已确认需重发用 `--repair`，中断后先用
+  `--confirm` 只核验。目标旁的 `.目录名.release-lock` 由系统锁协调，进程退出即释放，
+  保留目录。成功版本记录在 `.目录名.release-revision`。直接调用原脚本不经过这层校验。
+
 - 推送后默认按 `manage-sh` 和项目契约部署。纯文档、仅本地改动、无部署目标或用户暂缓时说明原因。
   部署失败保留已推送的提交，报告原因和修复方案。
 - 部署源须干净，HEAD 等于发布 SHA。主目录有他人改动时用本任务的干净工作树。
