@@ -16,7 +16,6 @@ from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
-
 _GIT_SHA = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _FILE_SHA = re.compile(r"[0-9a-fA-F]{64}")
 _REMOTE_TARGET = re.compile(
@@ -238,12 +237,30 @@ class _RemoteTarget:
 @contextmanager
 def _hold_remote(host, path):
     source = Path(__file__).read_text(encoding="utf-8")
-    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-               "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
-               "--", host, _REMOTE_COMMAND]
+    command = [
+        "ssh",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=2",
+        "--",
+        host,
+        _REMOTE_COMMAND,
+    ]
     with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr:
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=stderr, text=True, encoding="utf-8") as process:
+        with subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            text=True,
+            encoding="utf-8",
+        ) as process:
             endpoint = _RemoteTarget(process, stderr)
             try:
                 endpoint.send((source, path))

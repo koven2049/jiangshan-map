@@ -1,4 +1,5 @@
 """Run a project's agreed checks and keep resumable evidence outside its files."""
+
 from __future__ import annotations
 
 import argparse
@@ -43,8 +44,10 @@ def file_digest(path):
 def safe_path(name):
     require(isinstance(name, str) and name and "\x00" not in name, "Invalid path")
     p = Path(name)
-    require(not p.is_absolute() and p.parts and not {".git", ".."}.intersection(p.parts),
-            "Expected a project-relative path")
+    require(
+        not p.is_absolute() and p.parts and not {".git", ".."}.intersection(p.parts),
+        "Expected a project-relative path",
+    )
     require(all(not x.is_symlink() for x in (p, *p.parents)), "Linked path rejected")
     return p
 
@@ -66,16 +69,20 @@ def protected(plan):
             require(not f.is_symlink(), f"Linked baseline: {f}")
             if f.is_file():
                 result[str(f)] = file_digest(f)
-        require(any(p == Path(k) or p in Path(k).parents for k in result),
-                f"Empty acceptance baseline: {p}")
+        require(
+            any(p == Path(k) or p in Path(k).parents for k in result),
+            f"Empty acceptance baseline: {p}",
+        )
     return result
 
 
 def snapshot():
     head = sha()
     flags = git("ls-files", "-v", "-z").split(b"\0")
-    require(not any(row and (row.startswith(b"S ") or row[:1].islower()) for row in flags),
-            "Unverified index flags: assume-unchanged or skip-worktree")
+    require(
+        not any(row and (row.startswith(b"S ") or row[:1].islower()) for row in flags),
+        "Unverified index flags: assume-unchanged or skip-worktree",
+    )
     changes = git("status", "--porcelain=v1", "-z", "--untracked-files=all")
     result = {"sha": head, "dirty": bool(changes)}
     if changes:
@@ -92,15 +99,21 @@ def snapshot():
 
 
 def command(argv):
-    require(isinstance(argv, list) and argv and all(
-        isinstance(a, str) and "\x00" not in a for a in argv
-    ) and argv[0].strip(), "Each command must be a nonempty argument array")
+    require(
+        isinstance(argv, list)
+        and argv
+        and all(isinstance(a, str) and "\x00" not in a for a in argv)
+        and argv[0].strip(),
+        "Each command must be a nonempty argument array",
+    )
 
 
 def validate(plan):
-    require(isinstance(plan, dict) and not set(plan) - {
-        "goal", "checks", "protect", "release", "exempt", "controls"
-    }, "Unknown plan field")
+    require(
+        isinstance(plan, dict)
+        and not set(plan) - {"goal", "checks", "protect", "release", "exempt", "controls"},
+        "Unknown plan field",
+    )
     require(isinstance(plan.get("goal"), str) and plan["goal"].strip(), "Missing goal")
     checks = plan.get("checks")
     require(isinstance(checks, dict) and checks, "At least one check is required")
@@ -108,31 +121,48 @@ def validate(plan):
         require(name.strip(), "Empty check name")
         command(argv)
     controls = plan.get("controls", {})
-    require(isinstance(controls, dict) and controls.keys() <= checks.keys(),
-            "Each negative control must name a required check")
+    require(
+        isinstance(controls, dict) and controls.keys() <= checks.keys(),
+        "Each negative control must name a required check",
+    )
     for case in controls.values():
-        require(isinstance(case, dict) and set(case) == {"argv", "exit"} and
-                type(case["exit"]) is int and 0 < case["exit"] < 126 and case["exit"] != 77,
-                "A negative control needs argv and the expected rejection code")
+        require(
+            isinstance(case, dict)
+            and set(case) == {"argv", "exit"}
+            and type(case["exit"]) is int
+            and 0 < case["exit"] < 126
+            and case["exit"] != 77,
+            "A negative control needs argv and the expected rejection code",
+        )
         command(case["argv"])
     exempt = plan.get("exempt", {})
-    require(isinstance(exempt, dict) and not checks.keys() & exempt.keys() and all(
-        k.strip() and isinstance(v, str) and v.strip() for k, v in exempt.items()
-    ), "Exemptions require distinct names and reasons")
+    require(
+        isinstance(exempt, dict)
+        and not checks.keys() & exempt.keys()
+        and all(k.strip() and isinstance(v, str) and v.strip() for k, v in exempt.items()),
+        "Exemptions require distinct names and reasons",
+    )
     paths(plan.get("protect", []))
     if "release" in plan:
         r = plan["release"]
-        require(isinstance(r, dict) and set(r) <= {
-            "mode", "files", "probe", "branch", "target"
-        } and r.get("mode") in ("deploy", "deploy-local"), "Invalid release settings")
+        require(
+            isinstance(r, dict)
+            and set(r) <= {"mode", "files", "probe", "branch", "target"}
+            and r.get("mode") in ("deploy", "deploy-local"),
+            "Invalid release settings",
+        )
         require(paths(r.get("files", [])), "Specify files delivered to the target")
         command(r.get("probe"))
         branch = r.get("branch")
-        require(isinstance(branch, str) and re.fullmatch(r"[a-zA-Z0-9][\w./-]*", branch),
-                "Declare the release branch")
+        require(
+            isinstance(branch, str) and re.fullmatch(r"[a-zA-Z0-9][\w./-]*", branch),
+            "Declare the release branch",
+        )
         if r["mode"] == "deploy-local":
-            require(isinstance(r.get("target"), str) and Path(r["target"]).is_absolute(),
-                    "deploy-local requires an absolute destination")
+            require(
+                isinstance(r.get("target"), str) and Path(r["target"]).is_absolute(),
+                "deploy-local requires an absolute destination",
+            )
         else:
             require("target" not in r, "deploy uses the project's deploy.cfg")
 
@@ -144,8 +174,9 @@ def unique(pairs):
 
 
 def save(path, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
-                                     delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, mode="w", encoding="utf-8", delete=False
+    ) as f:
         try:
             json.dump(data, f, ensure_ascii=False, sort_keys=False)
             f.flush()
@@ -169,8 +200,13 @@ def report(data, source):
         valid = protected(plan) == data["baseline"]
     except (ValueError, OSError):
         valid = False
-    answer = {"goal": plan["goal"], "source": source, "baseline_ok": valid,
-              "exempt": plan.get("exempt", {}), "checks": {}}
+    answer = {
+        "goal": plan["goal"],
+        "source": source,
+        "baseline_ok": valid,
+        "exempt": plan.get("exempt", {}),
+        "checks": {},
+    }
     for name in plan["checks"]:
         item = data["results"].get(name, {"status": "NOT_RUN"}).copy()
         item["argv"] = plan["checks"][name]
@@ -225,8 +261,12 @@ def run_checks(path, data, fresh):
         if not fresh and name not in current["pending"]:
             continue
         data.pop("release", None)
-        entry = {"status": "RUNNING", "source": source, "host": socket.gethostname(),
-                 "started": int(time.time())}
+        entry = {
+            "status": "RUNNING",
+            "source": source,
+            "host": socket.gethostname(),
+            "started": int(time.time()),
+        }
         data["results"][name] = entry
         save(path, data)
         print("RUN", name, flush=True)
@@ -252,16 +292,24 @@ def run_checks(path, data, fresh):
 def destination(release):
     if release["mode"] == "deploy-local":
         target = Path(release["target"]).resolve(strict=True)
-        require(target != Path.cwd() and Path.cwd() not in target.parents and
-                target not in Path.cwd().parents, "Deployment directories overlap")
+        require(
+            target != Path.cwd()
+            and Path.cwd() not in target.parents
+            and target not in Path.cwd().parents,
+            "Deployment directories overlap",
+        )
         return str(target)
     # Match the standard manage.sh fields. Do not interpolate shell expressions.
     values = {}
     for line in safe_path("config/deploy.cfg").read_text().splitlines():
         key, sep, value = line.partition("=")
         if sep and key.strip() in ("ssh_target", "remote_path"):
-            require(key == key.lstrip() and key.strip() not in values and
-                    re.fullmatch(r"[a-zA-Z0-9_@./-]+", value.strip()), "Ambiguous deploy.cfg")
+            require(
+                key == key.lstrip()
+                and key.strip() not in values
+                and re.fullmatch(r"[a-zA-Z0-9_@./-]+", value.strip()),
+                "Ambiguous deploy.cfg",
+            )
             values[key.strip()] = value.strip()
     require(len(values) == 2, "Expected ssh_target and remote_path in config/deploy.cfg")
     return values["ssh_target"] + ":" + values["remote_path"]
@@ -269,7 +317,9 @@ def destination(release):
 
 def release_ready(data, source, target):
     r = data["plan"]["release"]
-    require(not source["dirty"] and snapshot() == source, "Release requires the clean checked commit")
+    require(
+        not source["dirty"] and snapshot() == source, "Release requires the clean checked commit"
+    )
     state = report(data, source)
     require(state["baseline_ok"] and not state["pending"], "Run all agreed checks first")
     require(destination(r) == target, "Deployment destination changed")
@@ -284,8 +334,9 @@ def release_ready(data, source, target):
 
 
 def preview(argv):
-    result = subprocess.run([*argv[:2], "-d", *argv[2:]], stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT)
+    result = subprocess.run(
+        [*argv[:2], "-d", *argv[2:]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
     require(result.returncode == 0, "Deployment preview failed")
     protected_names = {b".git", b".env", b"config", b"runtime", b"run", b"data", b"logs"}
     for line in result.stdout.splitlines():
@@ -313,8 +364,14 @@ def publish(path, data, confirm, repair):
         if lease.previous and lease.previous != rev:
             git("merge-base", "--is-ancestor", lease.previous, rev)
         release_ready(data, source, target)
-        event = {"status": "RUNNING", "source": source, "started": int(time.time()),
-                 "host": socket.gethostname(), "target": target, "files": files}
+        event = {
+            "status": "RUNNING",
+            "source": source,
+            "started": int(time.time()),
+            "host": socket.gethostname(),
+            "target": target,
+            "files": files,
+        }
         data["release"] = event
         save(path, data)
         try:
@@ -322,8 +379,9 @@ def publish(path, data, confirm, repair):
                 argv = ["./manage.sh", r["mode"]]
                 if r["mode"] == "deploy-local":
                     argv.append(target)
-                if not lease.previous or git("diff", "--name-only", lease.previous, rev,
-                                             "--", ".rsync-exclude", "manage.sh"):
+                if not lease.previous or git(
+                    "diff", "--name-only", lease.previous, rev, "--", ".rsync-exclude", "manage.sh"
+                ):
                     preview(argv)
                     release_ready(data, source, target)
                     event["preview"] = "PASS"
@@ -333,8 +391,10 @@ def publish(path, data, confirm, repair):
             env.pop("HARNESS_RELEASE_SHA", None)
             probe = subprocess.run(r["probe"], env=env, stdout=subprocess.PIPE)
             require(probe.returncode == 0, "Live probe failed")
-            require([l for l in probe.stdout.splitlines() if l.strip()][-1:] == [rev.encode()],
-                    "Live probe did not confirm the running revision")
+            require(
+                [line for line in probe.stdout.splitlines() if line.strip()][-1:] == [rev.encode()],
+                "Live probe did not confirm the running revision",
+            )
             release_ready(data, source, target)
             lease.record()
             event["status"] = "PASS"
