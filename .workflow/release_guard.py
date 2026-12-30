@@ -252,31 +252,33 @@ def _hold_remote(host, path):
         host,
         _REMOTE_COMMAND,
     ]
-    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr:
-        with subprocess.Popen(
+    with (
+        tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr,
+        subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=stderr,
             text=True,
             encoding="utf-8",
-        ) as process:
-            endpoint = _RemoteTarget(process, stderr)
+        ) as process,
+    ):
+        endpoint = _RemoteTarget(process, stderr)
+        try:
+            endpoint.send((source, path))
+            endpoint.previous = endpoint.receive()
+            yield endpoint
+            endpoint.call("close", None)
+        finally:
+            with suppress(BrokenPipeError):
+                process.stdin.close()
             try:
-                endpoint.send((source, path))
-                endpoint.previous = endpoint.receive()
-                yield endpoint
-                endpoint.call("close", None)
-            finally:
-                with suppress(BrokenPipeError):
-                    process.stdin.close()
-                try:
-                    process.wait(timeout=35)
-                except subprocess.TimeoutExpired as error:
-                    process.kill()
-                    raise RuntimeError("SSH release session did not close") from error
-            if process.returncode:
-                raise RuntimeError(endpoint.failure())
+                process.wait(timeout=35)
+            except subprocess.TimeoutExpired as error:
+                process.kill()
+                raise RuntimeError("SSH release session did not close") from error
+        if process.returncode:
+            raise RuntimeError(endpoint.failure())
 
 
 def _connect(target):
